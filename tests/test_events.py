@@ -14,10 +14,20 @@ class EventsTests(OperatorSetup, unittest.TestCase):
         self.result = {'receipt': self.request['receipt'], 'event': 'accepted-1', 'at': 112, 'received': 114,
                        'label': strategy.LABELS[0]}
 
-    def test_segment_rate_shrinks_to_prior_when_no_segment_labels(self):
-        rate, count = events.segment_rate({'all': {'good': 6, 'bad': 2}}, 'other', ('good', 'bad'))
+    def test_segment_rate_shrinks_to_neutral_prior_without_segment_leakage(self):
+        # A strong pooled history in other segments must not move this segment's
+        # rate: an unlabeled segment always reads the neutral Beta(1, 2) prior.
+        rate, count = events.segment_rate({'all': {'good': 60, 'bad': 2}},
+                                          'other', ('good', 'bad'))
         self.assertEqual(count, 0)
-        self.assertAlmostEqual(rate, 7 / 11)
+        self.assertAlmostEqual(rate, 1 / 3)
+
+    def test_segment_rate_uses_only_matching_segment_labels(self):
+        counts = {'all': {'good': 60, 'bad': 20},
+                  'segments': {'here': {'good': 2, 'bad': 1}}}
+        rate, count = events.segment_rate(counts, 'here', ('good', 'bad'))
+        self.assertEqual(count, 3)
+        self.assertAlmostEqual(rate, (2 + 1) / (3 + 3))
 
     def test_duplicate_label_cannot_be_rewritten(self):
         result = self.invoke('feedback', self.result)

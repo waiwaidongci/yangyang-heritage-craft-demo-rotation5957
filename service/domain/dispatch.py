@@ -32,8 +32,11 @@ def evaluate(db, request, active, policy):
     digest = blake2s(f"{active['edition']}:{policy.assignment_key(request)}".encode(), digest_size=8).digest()
     bucket = int.from_bytes(digest, 'big') % 10_000
     ranked = policy.select(active, request['input'], candidate_status, history, bucket)
+    selected = ranked['ranked'][0]['key'] if ranked['ranked'] else None
     return {'edition': active['edition'], 'epoch': active['epoch'], 'bucket': bucket,
-            'selected': ranked[0]['key'] if ranked else None, 'results': ranked,
+            'selected': selected,
+            'selection_reason': ranked['ranked'][0]['reason'] if selected else 'no admissible candidate',
+            'results': ranked['ranked'], 'rejected': ranked['rejected'],
             'sources': {key: {k: v for k, v in state.items() if k != 'values'}
                         for key, state in candidate_status.items()}}
 

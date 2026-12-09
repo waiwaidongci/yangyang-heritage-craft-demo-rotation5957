@@ -4,6 +4,17 @@ import unicodedata
 from . import events
 from .editions import identifier, identifiers, integer, switch
 
+# Why a candidate cannot be offered to a visiting party, keyed by candidate key.
+REJECTION_REASONS = {
+    'source_unavailable': 'live source is missing, stale, invalid or disabled',
+    'not_accepting': 'host is not accepting visitors on the latest frame',
+    'lane_mismatch': 'candidate does not serve the requested lane segment',
+    'access_mismatch': 'step-free access is required but not provided',
+    'craft_already_seen': 'the party already visited this craft',
+    'dwell_budget': 'planned stay would leave less than the budgeted connection reserve',
+    'capacity': 'not enough free places for the party size',
+}
+
 
 def text(value, label, limit=120):
     if not isinstance(value, str):
@@ -91,7 +102,8 @@ def preview(data):
         raise ValueError('baseline must identify a candidate')
     config = {'settings': settings(data), 'baseline': baseline, 'entries': candidates}
     order = select(config, context_values, observation_states, {}, integer(data.get('bucket', 0), 'bucket', 0, 9999))
-    return {'results': order, 'missing': sorted(set(candidates) - {item['key'] for item in order}),
+    return {'results': order['ranked'], 'rejected': order['rejected'],
+            'missing': sorted(set(candidates) - {item['key'] for item in order['ranked']}),
             'states': {key: frame['state'] for key, frame in observation_states.items()}}
 
 
@@ -125,35 +137,80 @@ def context(data):
             'accessible': switch(data['accessible'],'accessible'), 'previous': identifiers(earlier,'previous') if earlier else []}
 
 
-def available(config, status, wanted):
-    if status['state'] != 'fresh' or not status['values']['ready']:
-        return None
-    if wanted['segment'] not in config['lanes'] or wanted['accessible'] and not config['accessible']:
-        return None
+def admissibility(config, status, wanted, reserve):
+    """Recheck every hard constraint, including the stay-budget reserve.
+
+    Returns (begin, free) for an admissible candidate or None together with a
+    stable rejection code so the read-back can explain every exclusion.
+    """
+    if status['state'] != 'fresh':
+        return None, 'source_unavailable'
+    values = status['values']
+    if not values['ready']:
+        return None, 'not_accepting'
+    if wanted['segment'] not in config['lanes']:
+        return None, 'lane_mismatch'
+    if wanted['accessible'] and not config['accessible']:
+        return None, 'access_mismatch'
     if config['craft'] in wanted['previous']:
-        return None
-    begin = max(wanted['from'], config['from'] + status['values']['delay'])
+        return None, 'craft_already_seen'
+    begin = max(wanted['from'], config['from'] + values['delay'])
     end = begin + config['minutes'] * 60
     if end > min(config['until'], wanted['from'] + 60 * wanted['duration']):
-        return None
-    free = config['capacity'] - status['values']['headcount']
-    return (begin, free) if free >= wanted['visitors'] else None
+        return None, 'dwell_budget'
+    # The connection reserve is the slack that must remain after the planned stay.
+    stay_budget = wanted['from'] + 60 * wanted['duration']
+    if stay_budget - end < reserve:
+        return None, 'dwell_budget'
+    free = config['capacity'] - values['headcount']
+    if free < wanted['visitors']:
+        return None, 'capacity'
+    return (begin, free), None
+
+
+def rationale(key, reason, segment, segment_rate, matured, total, wait, margin,
+              exploration, novelty):
+    """Deterministic human-readable explanation stored on the receipt."""
+    basis = f"lane {segment}: {matured}/{total} labeled visits in this request class"
+    shrink = f"segment stay rate {segment_rate:.3f} after prior shrinkage"
+    budget = f"connection reserve {margin}s remains after the planned dwell"
+    explore = f"exploration bonus {round(novelty, 2)}" if exploration else "mature traffic, no exploration bonus"
+    return f"{key}: {reason}; {basis}; {shrink}; opening wait {wait:.1f} min; {budget}; {explore}"
 
 
 def select(active, wanted, sources, evidence, bucket):
-    ranked = []
-    exploration = bucket < active['settings']['holdout_bp']
+    ranked, rejected = [], []
+    settings = active['settings']
+    exploration = bucket < settings['holdout_bp']
+    segment = wanted['segment']
     for key, config in active['entries'].items():
-        valid = available(config, sources[key], wanted)
+        valid, rejection = admissibility(config, sources[key], wanted, settings['budget'])
         if valid is None:
+            rejected.append({'key': key, 'rejected': rejection,
+                             'reason': REJECTION_REASONS[rejection]})
             continue
         start, free = valid
-        overall = evidence.get(key, {}).get('all', {})
-        mature = sum(overall.get(label, 0) for label in LABELS)
-        rate = events.rate(overall, LABELS, 2, 2)
-        novelty = exp(-mature / 3) * 20 if exploration else 0
+        item_evidence = evidence.get(key, {})
+        overall = item_evidence.get('all', {})
+        total = sum(overall.get(label, 0) for label in LABELS)
+        # Only same-lane (same request class) evidence decides this lane; other
+        # segments never enter either the estimate or the shrinkage prior.
+        stay_rate, matured = events.segment_rate(item_evidence, segment, LABELS)
+        novelty = exp(-matured / 3) * 20 if exploration else 0
         wait = (start - wanted['from']) / 60
-        rank = rate * 60 + novelty - wait * 2 + min(5, free - wanted['visitors'])
-        ranked.append(choice(key, rank, 'explore_stop' if exploration else 'observed_stop',
-                             planned_start=start, craft=config['craft'], seats=free, matured=mature))
-    return score_order(ranked)
+        rank = stay_rate * 60 + novelty - wait * 2 + min(5, free - wanted['visitors'])
+        end = start + config['minutes'] * 60
+        margin = wanted['from'] + 60 * wanted['duration'] - end
+        reason = rationale(key, 'explore_stop' if exploration else 'observed_stop', segment,
+                           stay_rate, matured, total, wait, margin, exploration, novelty)
+        ranked.append(choice(key, rank, reason,
+                             segment=segment, segment_rate=round(stay_rate, 5),
+                             segment_labeled=matured, total_labeled=total,
+                             planned_start=start, planned_end=end,
+                             budget_reserve_seconds=settings['budget'],
+                             stay_margin_seconds=margin, craft=config['craft'],
+                             seats=free, matured=matured))
+    # A total order: score desc, then candidate key, so identical requests and
+    # tied scores always read back the same unique sequence.
+    return {'ranked': score_order(ranked),
+            'rejected': sorted(rejected, key=lambda row: row['key'])}

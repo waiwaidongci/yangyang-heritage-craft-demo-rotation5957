@@ -9,6 +9,8 @@ def configure(db):
         label TEXT NOT NULL, at INTEGER NOT NULL, received INTEGER NOT NULL
     )''')
     db.execute('CREATE INDEX IF NOT EXISTS receipts_by_epoch ON dispatch_receipt(scope,epoch,at,item)')
+    # Covers the bounded layered sample scan (scope, epoch, seq window) up to 500 rows.
+    db.execute('CREATE INDEX IF NOT EXISTS receipts_sample_scan ON dispatch_receipt(scope,epoch,seq)')
 
 
 def attribute(db, data, policy):
@@ -82,7 +84,7 @@ def sample(db, data, policy):
     epoch = integer(data['epoch'], 'epoch', 1)
     at = integer(data['at'], 'at')
     after = integer(data.get('after', 0), 'after')
-    limit = integer(data.get('limit', 25), 'limit', 1, 100)
+    limit = integer(data.get('limit', 25), 'limit', 1, 500)
     rows = db.execute('''SELECT r.seq,r.receipt,r.item,r.segment,r.at,r.epoch,o.label,o.received
         FROM dispatch_receipt r LEFT JOIN outcome o ON r.receipt=o.receipt AND o.received<=?
         WHERE r.scope=? AND r.epoch=? AND r.at<=? AND r.seq>? AND r.item IS NOT NULL
@@ -106,12 +108,17 @@ def timeline(db, data):
 
 
 def segment_rate(counts, segment, labels):
-    overall = counts.get('all', {})
+    """Stay rate for one request class, shrunk toward a fixed neutral prior.
+
+    Only evidence labeled with this segment enters the estimate. The shrinkage
+    anchor deliberately ignores other segments: otherwise long-visit history
+    would leak into short-connection decisions through the prior. With no local
+    labels the neutral rate is 1/3 (Beta(1, 2)).
+    """
     selected = counts.get('segments', {}).get(segment, {})
-    base = rate(overall, labels, 1, 2)
     maturity = sum(selected.get(name, 0) for name in labels)
     raw = selected.get(labels[0], 0)
-    return (raw + 4 * base) / (maturity + 4), maturity
+    return (raw + 1) / (maturity + 3), maturity
 
 
 def unresolved(db, data, policy):
